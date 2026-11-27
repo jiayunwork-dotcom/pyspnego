@@ -9,6 +9,7 @@ import pytest
 import spnego._ntlm_raw.crypto as crypto
 from spnego._ntlm_raw.messages import FileTime, NegotiateFlags, TargetInfo
 from spnego._text import to_text
+from spnego.exceptions import OperationNotAvailableError
 
 from .._ntlm_raw import (
     TEST_CLIENT_CHALLENGE,
@@ -282,3 +283,51 @@ def test_signkey_server():
     actual = crypto.signkey(NegotiateFlags.extended_session_security, TEST_RANDOM_SESSION_KEY, "accept")
 
     assert actual == b"\xd0\x4d\x6f\x10\x74\x10\x41\xd1\xd2\x46\xd6\x41\x88\xd7\xa8\xad"
+
+
+def test_rc4_matches_backends():
+    key = os.urandom(16)
+    data = os.urandom(4096)
+
+    default = crypto.rc4init(key)
+    reversible = crypto.rc4init(key, reversible=True)
+
+    assert default.update(data[:100]) == reversible.update(data[:100])
+    assert default.update(data[100:]) == reversible.update(data[100:])
+    assert default.update(b"") == reversible.update(b"")
+    assert default.update(b"tail") == reversible.update(b"tail")
+
+
+def test_rc4_default_not_snapshotable():
+    handle = crypto.rc4init(b"\x00" * 16)
+
+    assert not handle.supports_snapshot
+    with pytest.raises(OperationNotAvailableError, match="does not support snapshots"):
+        handle.snapshot()
+    with pytest.raises(OperationNotAvailableError, match="does not support snapshots"):
+        handle.restore(None)
+
+
+def test_rc4_snapshot_restore_is_constant_size():
+    handle = crypto.rc4init(b"\x00" * 16, reversible=True)
+    handle.update(os.urandom(4096))
+    snapshot = handle.snapshot()
+
+    # The snapshot is the 256 byte RC4 permutation plus the 2 index values, independent of how much data was processed.
+    permutation, i, j = snapshot
+    assert len(permutation) == 256
+    assert 0 <= i <= 255
+    assert 0 <= j <= 255
+
+    # A restored handle replays the same keystream from the saved point.
+    handle.restore(snapshot)
+    expected = handle.update(b"after snapshot")
+    handle.restore(snapshot)
+    assert handle.update(b"after snapshot") == expected
+
+    # Multiple failures keep producing the same bytes and the snapshot never grows.
+    for _ in range(100):
+        handle.restore(snapshot)
+        assert handle.update(b"after snapshot") == expected
+        handle.restore(snapshot)
+        assert handle.snapshot() == snapshot

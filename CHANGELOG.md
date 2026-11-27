@@ -1,5 +1,19 @@
 # Changelog
 
+## TBD
+
+* Add `NegotiateOptions.ntlm_reversible_verification` for the pure Python NTLM context
+  * When enabled with ESS negotiated, a received message that fails its integrity check no longer consumes the
+    incoming RC4 keystream or the receive sequence number, so the sender can resend the original message and it is
+    accepted
+  * `unwrap`, `unwrap_iov`, `unwrap_winrm`, and `verify` all share the same receive state and only advance it once on a
+    successful check
+  * The option forces the Python NTLM provider and raises `FeatureMissingError` for SSPI, GSSAPI, Kerberos, and
+    CredSSP which cannot roll back their receive state
+  * Recovery keeps only a constant size snapshot of the incoming RC4 state, it does not store or replay message
+    history, and a receive failure never changes what this side sends next
+  * Disabled by default, the existing fail-closed behaviour and the bytes produced for outgoing messages are unchanged
+
 ## 0.12.4 - 2026-10-06
 
 * Fix SSPI acceptor with explicit `Password` or `KerberosKeytab` credentials failing with `SEC_E_LOGON_DENIED` when the username is in the UPN form `user@REALM`

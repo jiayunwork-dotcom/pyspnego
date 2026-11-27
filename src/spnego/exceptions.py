@@ -78,6 +78,16 @@ class NegotiateOptions(enum.IntFlag):
         To created a wrapped WinRM message the IOV extensions are required when using Kerberos auth. Setting this flag
         will skip Kerberos when `protocol='negotiate'` if the IOV headers aren't present and just fallback to NTLM.
 
+    ntlm_reversible_verification:
+        Make the pure Python NTLM context transactional when it receives a message. A message that fails its integrity
+        check no longer consumes the incoming RC4 keystream or the receive sequence number, so the sender can resend
+        the original message after a corrupted copy was rejected. This is only available when the context is completed
+        with Extended Session Security (ESS) negotiated; the flag is rejected by providers that cannot roll back their
+        receive state like SSPI or GSSAPI. When `protocol='ntlm'` is used the Python NTLM context is selected so the
+        mode never silently degrades to a native implementation, and under `protocol='negotiate'` it is passed to the
+        NTLM fallback only. The default is off, which keeps the existing fail-closed receive behaviour where a failed
+        verification advances the keystream and every later message is rejected as well.
+
     .. _gss-ntlmssp:
         https://github.com/gssapi/gss-ntlmssp
     """
@@ -94,6 +104,7 @@ class NegotiateOptions(enum.IntFlag):
     session_key = 0x00000020
     wrapping_iov = 0x00000040
     wrapping_winrm = 0x00000080
+    ntlm_reversible_verification = 0x00000100
 
 
 class FeatureMissingError(Exception):
@@ -111,6 +122,8 @@ class FeatureMissingError(Exception):
             NegotiateOptions.wrapping_winrm: "The system is missing the GSSAPI IOV extension headers required for "
             "WinRM encryption with Kerberos.",
             NegotiateOptions.session_key: "The protocol selected does not support getting the session key.",
+            NegotiateOptions.ntlm_reversible_verification: "The selected NTLM provider cannot roll back a failed "
+            "integrity check, only the pure Python NTLM context can.",
         }.get(self.feature_id, "Unknown option flag: %d" % self.feature_id)
 
         return msg

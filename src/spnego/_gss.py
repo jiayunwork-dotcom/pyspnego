@@ -30,13 +30,14 @@ from spnego._credential import (
 )
 from spnego._text import to_bytes, to_text
 from spnego.channel_bindings import GssChannelBindings
-from spnego.exceptions import GSSError as NativeError
 from spnego.exceptions import (
+    FeatureMissingError,
     InvalidCredentialError,
     NegotiateOptions,
     NoContextError,
     SpnegoError,
 )
+from spnego.exceptions import GSSError as NativeError
 from spnego.iov import BufferType, IOVBuffer, IOVResBuffer
 
 log = logging.getLogger(__name__)
@@ -348,6 +349,9 @@ class GSSAPIProxy(ContextProxy):
     ) -> None:
         if not HAS_GSSAPI:
             raise ImportError("GSSAPIProxy requires the Python gssapi library: %s" % GSSAPI_IMP_ERR)
+
+        if options & NegotiateOptions.ntlm_reversible_verification:
+            raise FeatureMissingError(NegotiateOptions.ntlm_reversible_verification)
 
         credentials = unify_credentials(username, password)
         super(GSSAPIProxy, self).__init__(

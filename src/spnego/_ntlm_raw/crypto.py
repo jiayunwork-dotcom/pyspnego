@@ -30,6 +30,7 @@ from spnego._ntlm_raw.messages import (
     NTClientChallengeV2,
     TargetInfo,
 )
+from spnego.exceptions import OperationNotAvailableError
 
 try:
     # cryptography 43.0.0 and later moved ARC4 to decrepit
@@ -48,6 +49,10 @@ _NTLM_HASH_PATTERN = re.compile(r"^[a-fA-F0-9]{32}:[a-fA-F0-9]{32}$")
 class RC4Handle:
     """RC4 class to wrap the underlying crypto function."""
 
+    # Whether this handle can take and restore a constant size snapshot of its keystream position. The cryptography
+    # backed context cannot be copied so it is always forward only.
+    supports_snapshot = False
+
     def __init__(self, key: bytes) -> None:
         self._key = key
 
@@ -64,6 +69,85 @@ class RC4Handle:
         arc4 = algorithms.ARC4(self._key)
         cipher = Cipher(arc4, mode=None, backend=default_backend())
         self._handle = cipher.encryptor()
+
+    def snapshot(self) -> typing.Any:
+        """Capture the current keystream position or raise if it cannot be captured."""
+        raise OperationNotAvailableError(context_msg="This RC4 handle does not support snapshots")
+
+    def restore(self, state: typing.Any) -> None:
+        """Restore a previously captured keystream position or raise if it cannot be restored."""
+        raise OperationNotAvailableError(context_msg="This RC4 handle does not support snapshots")
+
+
+class SnapshotableRC4Handle(RC4Handle):
+    """A RC4 handle that can roll its keystream back to a saved position.
+
+    The cryptography cipher contexts cannot be copied or serialized, and an RC4 keystream can only be rebuilt from the
+    start which would make the recovery cost grow with the number of bytes received so far. This implementation keeps
+    the RC4 state itself, the 256 byte permutation and the two index values, so a snapshot and a restore both take a
+    constant amount of work and memory no matter how much data was processed before.
+
+    This is a pure Python implementation and is slower than the cryptography backed :class:`RC4Handle`. It is only used
+    for the incoming direction of a context that has opted into receiving rollback.
+    """
+
+    supports_snapshot = True
+
+    # The RC4 state kept in memory, the 256 byte permutation and the 2 index values into it.
+    _permutation: bytearray
+    _i: int
+    _j: int
+
+    def __init__(self, key: bytes) -> None:
+        self._key = key
+        self.reset()
+
+    def update(self, b_data: bytes) -> bytes:
+        """Update the RC4 stream and return the encrypted/decrypted bytes."""
+        s = self._permutation
+        i = self._i
+        j = self._j
+        out = bytearray(len(b_data))
+
+        for idx, value in enumerate(b_data):
+            i = (i + 1) & 0xFF
+            si = s[i]
+            j = (j + si) & 0xFF
+            sj = s[j]
+            s[i] = sj
+            s[j] = si
+            out[idx] = value ^ s[(si + sj) & 0xFF]
+
+        self._i = i
+        self._j = j
+
+        return bytes(out)
+
+    def reset(self) -> None:
+        """Reset's the cipher stream back to the original state."""
+        s = bytearray(range(256))
+        j = 0
+        key = self._key
+        key_length = len(key)
+
+        for i in range(256):
+            j = (j + s[i] + key[i % key_length]) & 0xFF
+            s[i], s[j] = s[j], s[i]
+
+        self._permutation = s
+        self._i = 0
+        self._j = 0
+
+    def snapshot(self) -> typing.Tuple[bytes, int, int]:
+        """Capture the keystream position as a constant size value."""
+        return bytes(self._permutation), self._i, self._j
+
+    def restore(self, state: typing.Tuple[bytes, int, int]) -> None:
+        """Restore a position captured by :meth:`snapshot`."""
+        permutation, i, j = state
+        self._permutation = bytearray(permutation)
+        self._i = i
+        self._j = j
 
 
 def is_ntlm_hash(password: str) -> bool:
@@ -426,8 +510,20 @@ def rc4k(k: bytes, d: bytes) -> bytes:
     return rc4init(k).update(d)
 
 
-def rc4init(k: bytes) -> RC4Handle:
-    """Initialization of the RC4 handle using the key specified."""
+def rc4init(k: bytes, *, reversible: bool = False) -> RC4Handle:
+    """Initialization of the RC4 handle using the key specified.
+
+    Args:
+        k: The key to initialize the RC4 stream with.
+        reversible: Use a handle whose keystream position can be snapshotted and restored. Defaults to the faster
+            handle backed by cryptography which can only move forwards.
+
+    Returns:
+        RC4Handle: The initialized handle.
+    """
+    if reversible:
+        return SnapshotableRC4Handle(k)
+
     return RC4Handle(k)
 
 

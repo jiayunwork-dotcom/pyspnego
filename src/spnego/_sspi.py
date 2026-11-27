@@ -31,6 +31,7 @@ from spnego._credential import (
 )
 from spnego.channel_bindings import GssChannelBindings
 from spnego.exceptions import (
+    FeatureMissingError,
     InvalidCredentialError,
     NegotiateOptions,
     NoContextError,
@@ -164,6 +165,9 @@ class SSPIProxy(ContextProxy):
 
         if not HAS_SSPI:
             raise ImportError("SSPIProxy requires the Windows only sspilib python package")
+
+        if options & NegotiateOptions.ntlm_reversible_verification:
+            raise FeatureMissingError(NegotiateOptions.ntlm_reversible_verification)
 
         credentials = unify_credentials(username, password)
         super(SSPIProxy, self).__init__(

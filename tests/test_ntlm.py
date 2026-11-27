@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import socket
+import typing
 
 import pytest
 
@@ -15,7 +16,7 @@ import spnego._ntlm as ntlm
 import spnego.channel_bindings
 import spnego.iov
 from spnego._credential import CredentialCache
-from spnego._ntlm_raw.crypto import md4
+from spnego._ntlm_raw.crypto import RC4Handle, md4, rc4init, sealkey, signkey
 from spnego._ntlm_raw.messages import (
     Authenticate,
     AvId,
@@ -30,6 +31,7 @@ from spnego._text import to_bytes, to_text
 from spnego.exceptions import (
     BadBindingsError,
     BadMICError,
+    FeatureMissingError,
     InvalidTokenError,
     NoContextError,
     OperationNotAvailableError,
@@ -1004,3 +1006,512 @@ def test_ntlm_iov_unwrapping_as_stream(ntlm_cred):
     assert res4.qop == 0
     assert len(res4.buffers) == 2
     assert res4.buffers[1].data == b"data"
+
+
+REVERSIBLE = spnego.NegotiateOptions.ntlm_reversible_verification
+
+
+def _ntlm_pair(
+    ntlm_cred: typing.Tuple[str, str],
+    options: spnego.NegotiateOptions = spnego.NegotiateOptions.use_ntlm,
+    session_key: typing.Optional[bytes] = None,
+) -> typing.Tuple[ntlm.NTLMProxy, ntlm.NTLMProxy]:
+    """Creates a completed client/server NTLM pair with the options specified."""
+    c = spnego.client(ntlm_cred[0], ntlm_cred[1], hostname=socket.gethostname(), protocol="ntlm", options=options)
+    s = spnego.server(protocol="ntlm", options=options)
+
+    s.step(c.step(s.step(c.step())))
+
+    assert isinstance(c, ntlm.NTLMProxy)
+    assert isinstance(s, ntlm.NTLMProxy)
+
+    if session_key is not None:
+        # Pin both sides to a known key so two independent exchanges can be compared byte for byte.
+        for ctx, usage in [(c, "initiate"), (s, "accept")]:
+            in_usage = "accept" if usage == "initiate" else "initiate"
+            ctx._session_key = session_key
+            ctx._sign_key_out = signkey(ctx._context_attr, session_key, usage)
+            ctx._sign_key_in = signkey(ctx._context_attr, session_key, in_usage)
+            ctx._handle_out = rc4init(sealkey(ctx._context_attr, session_key, usage))
+            ctx._handle_in = rc4init(
+                sealkey(ctx._context_attr, session_key, in_usage),
+                reversible=ctx._receive_can_rollback,
+            )
+            ctx._NTLMProxy__seq_num_in = 0  # type: ignore[attr-defined]
+            ctx._NTLMProxy__seq_num_out = 0  # type: ignore[attr-defined]
+
+    return c, s
+
+
+def _reversible_pair(
+    ntlm_cred: typing.Tuple[str, str],
+    session_key: typing.Optional[bytes] = None,
+) -> typing.Tuple[ntlm.NTLMProxy, ntlm.NTLMProxy]:
+    return _ntlm_pair(ntlm_cred, options=spnego.NegotiateOptions.use_ntlm | REVERSIBLE, session_key=session_key)
+
+
+def _wrap_iov_message(
+    context: spnego.ContextProxy, plaintext: bytes
+) -> typing.Tuple[typing.List[spnego.iov.IOVResBuffer], bytes]:
+    """Wraps the plaintext into IOV buffers of (header + data) ordered for unwrap."""
+    res = context.wrap_iov([spnego.iov.BufferType.header, plaintext])
+    return [res.buffers[0], res.buffers[1]], plaintext
+
+
+def _wrap_winrm_message(context: spnego.ContextProxy, plaintext: bytes) -> typing.Tuple[bytes, bytes]:
+    """Wraps the plaintext into a raw (signature + ciphertext) message as unwrap expects."""
+    wrapped = context.wrap(plaintext)
+    return wrapped.data, plaintext
+
+
+def test_ntlm_reversible_option_selects_python_provider(ntlm_cred):
+    c = spnego.client(ntlm_cred[0], ntlm_cred[1], hostname=socket.gethostname(), protocol="ntlm", options=REVERSIBLE)
+    s = spnego.server(protocol="ntlm", options=REVERSIBLE)
+
+    assert isinstance(c, ntlm.NTLMProxy)
+    assert isinstance(s, ntlm.NTLMProxy)
+    assert c.options & REVERSIBLE
+
+
+def test_ntlm_reversible_negotiate_uses_python_fallback(ntlm_cred):
+    c = spnego.client(
+        ntlm_cred[0], ntlm_cred[1], hostname=socket.gethostname(), protocol="negotiate", options=REVERSIBLE
+    )
+    s = spnego.server(protocol="negotiate", options=REVERSIBLE)
+
+    assert isinstance(c, spnego._negotiate.NegotiateProxy)
+    assert isinstance(s, spnego._negotiate.NegotiateProxy)
+
+
+@pytest.mark.parametrize(
+    "protocol, native_opt",
+    [
+        ("ntlm", spnego.NegotiateOptions.use_sspi),
+        ("ntlm", spnego.NegotiateOptions.use_gssapi),
+        ("kerberos", spnego.NegotiateOptions.none),
+    ],
+)
+def test_ntlm_reversible_rejects_unsupported_providers(protocol, native_opt):
+    with pytest.raises(FeatureMissingError, match="cannot roll back a failed integrity check"):
+        spnego.client("user", "pass", protocol=protocol, options=REVERSIBLE | native_opt)
+
+
+def _in_handle(context: ntlm.NTLMProxy) -> RC4Handle:
+    assert context._handle_in is not None
+    return context._handle_in
+
+
+def test_ntlm_reversible_default_is_fail_closed(ntlm_cred):
+    c, s = _ntlm_pair(ntlm_cred)
+
+    assert not s._receive_can_rollback
+    assert not _in_handle(s).supports_snapshot
+
+    wrapped = c.wrap(b"data")
+    tampered = bytearray(wrapped.data)
+    tampered[-1] ^= 0xFF
+
+    with pytest.raises(BadMICError, match="Invalid Message integrity Check"):
+        s.unwrap(bytes(tampered))
+
+    # Without the option the old fail-closed behaviour remains and the retried original no longer verifies.
+    with pytest.raises(BadMICError, match="Invalid Message integrity Check"):
+        s.unwrap(wrapped.data)
+
+
+@pytest.mark.parametrize("corrupt", ["ciphertext", "signature"])
+def test_ntlm_reversible_recovers_after_tamper(ntlm_cred, corrupt):
+    c, s = _reversible_pair(ntlm_cred)
+
+    assert s._receive_can_rollback
+
+    wrapped = c.wrap(b"payload")
+    tampered = bytearray(wrapped.data)
+    tampered[-1 if corrupt == "ciphertext" else 1] ^= 0x01
+
+    with pytest.raises(BadMICError, match="Invalid Message integrity Check"):
+        s.unwrap(bytes(tampered))
+
+    assert s.unwrap(wrapped.data).data == b"payload"
+
+
+def test_ntlm_reversible_verify_recovers(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    sig = c.sign(b"data")
+    with pytest.raises(BadMICError, match="Invalid Message integrity Check"):
+        s.verify(b"other", sig)
+
+    assert s.verify(b"data", sig) == 0
+
+
+def test_ntlm_reversible_failure_keeps_receive_position(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    seq_before = s._NTLMProxy__seq_num_in  # type: ignore[attr-defined]
+    snapshot_before = _in_handle(s).snapshot()
+
+    sig = c.sign(b"data")
+    with pytest.raises(BadMICError):
+        s.verify(b"data 2", sig)
+
+    assert s._NTLMProxy__seq_num_in == seq_before  # type: ignore[attr-defined]
+    assert _in_handle(s).snapshot() == snapshot_before
+
+
+def test_ntlm_reversible_all_receive_paths_share_state(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    # Interleave the different receive functions. A successful receive must only advance the shared state once.
+    msg_a, expected_a = _wrap_iov_message(c, b"a")
+    assert s.unwrap_iov(msg_a).buffers[1].data == expected_a
+
+    msg_b = c.wrap(b"b")
+    assert s.unwrap_winrm(msg_b.data[:16], msg_b.data[16:]) == b"b"
+
+    msg_c, expected_c = _wrap_winrm_message(c, b"c")
+    assert s.unwrap(msg_c).data == expected_c
+
+    msg_d, expected_d = _wrap_iov_message(c, b"d")
+    assert s.unwrap_iov(msg_d).buffers[1].data == expected_d
+
+    # A corrupted message on one path does not move the position for the next path.
+    for plain in (b"e", b"f", b"g", b"h"):
+        msg, expected = _wrap_iov_message(c, plain)
+        tampered = [spnego.iov.IOVResBuffer(b.type, bytes(b.data or b"")) for b in msg]
+        data = tampered[1].data or b""
+        tampered[1] = spnego.iov.IOVResBuffer(spnego.iov.BufferType.data, data[:-1] + b"\x00")
+
+        with pytest.raises(BadMICError):
+            s.unwrap_iov(tampered)
+
+        assert s.unwrap_iov(msg).buffers[1].data == expected
+
+
+def test_ntlm_reversible_iov_sign_only_retry(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    res = c.wrap_iov(
+        [
+            (spnego.iov.BufferType.sign_only, b"sign 1"),
+            b"data",
+            (spnego.iov.BufferType.data_readonly, b"sign 2"),
+            spnego.iov.BufferType.header,
+        ]
+    )
+
+    # Corrupt the sign only buffer, the ciphertext still decrypts but the MIC no longer matches.
+    tampered = list(res.buffers)
+    tampered[0] = spnego.iov.IOVResBuffer(spnego.iov.BufferType.sign_only, b"sign X")
+    with pytest.raises(BadMICError):
+        s.unwrap_iov(tampered)
+
+    # The unchanged message is accepted afterwards.
+    res2 = s.unwrap_iov(res.buffers)
+    assert res2.buffers[1].data == b"data"
+
+
+def test_ntlm_reversible_truncated_signature(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    wrapped = c.wrap(b"data")
+    with pytest.raises(BadMICError, match="Invalid Message integrity Check"):
+        s.unwrap(wrapped.data[:8])
+
+    assert s.unwrap(wrapped.data).data == b"data"
+
+
+def test_ntlm_reversible_invalid_iov_still_raises(ntlm_cred):
+    _, s = _reversible_pair(ntlm_cred)
+
+    with pytest.raises(InvalidTokenError, match="unwrap_iov no IOV header buffer present"):
+        s.unwrap_iov([b"data"])
+
+    with pytest.raises(InvalidTokenError, match="unwrap_iov must only be used with 1 data IOV buffer"):
+        s.unwrap_iov([(spnego.iov.BufferType.header, b""), b"", b""])
+
+
+def test_ntlm_reversible_wrap_bytes_match_default(ntlm_cred):
+    key = os.urandom(16)
+    c, _ = _ntlm_pair(ntlm_cred, session_key=key)
+    c_rev, _ = _reversible_pair(ntlm_cred, session_key=key)
+
+    # Same key and same sequence numbers mean the sealed bytes must be byte for byte identical.
+    assert c.wrap(b"same bytes").data == c_rev.wrap(b"same bytes").data
+    assert c.sign(b"same bytes") == c_rev.sign(b"same bytes")
+
+
+def test_ntlm_reversible_send_state_unaffected_by_receive_failure(ntlm_cred):
+    key = os.urandom(16)
+    c, s = _reversible_pair(ntlm_cred, session_key=key)
+    c_ref, s_ref = _reversible_pair(ntlm_cred, session_key=key)
+    c_legacy, s_legacy = _ntlm_pair(ntlm_cred, session_key=key)
+
+    # Server receives a bad message while also sending, its outgoing stream must not change.
+    c_msg = c.wrap(b"client")
+    tampered = bytearray(c.wrap(b"client2").data)
+    tampered[-1] ^= 0x01
+
+    with pytest.raises(BadMICError):
+        s.unwrap(bytes(tampered))
+
+    server_wrap = s.wrap(b"server").data
+    legacy_wrap = s_legacy.wrap(b"server").data
+
+    # All three contexts have the same send history so the sealed bytes and signatures must be identical.
+    assert server_wrap == s_ref.wrap(b"server").data
+    assert server_wrap == legacy_wrap
+    assert s.sign(b"server") == s_ref.sign(b"server")
+
+    # The same holds for the client after a receive failure. Mirror the send history so the sequence numbers line up.
+    c_ref.wrap(b"client")
+    c_ref.wrap(b"client2")
+    c_legacy.wrap(b"client")
+    c_legacy.wrap(b"client2")
+
+    s_reply = s.wrap(b"reply")
+    bad_reply = bytearray(s_reply.data)
+    bad_reply[-1] ^= 0x01
+    with pytest.raises(BadMICError):
+        c.unwrap(bytes(bad_reply))
+
+    next_wrap = c.wrap(b"next").data
+    assert next_wrap == c_ref.wrap(b"next").data
+    assert next_wrap == c_legacy.wrap(b"next").data
+
+
+def test_ntlm_reversible_iov_bytes_match_default(ntlm_cred):
+    key = os.urandom(16)
+    c, _ = _ntlm_pair(ntlm_cred, session_key=key)
+    c_rev, _ = _reversible_pair(ntlm_cred, session_key=key)
+
+    iov: typing.List[typing.Any] = [
+        (spnego.iov.BufferType.sign_only, b"sign 1"),
+        b"data",
+        (spnego.iov.BufferType.data_readonly, b"sign 2"),
+        spnego.iov.BufferType.header,
+    ]
+    default_res = c.wrap_iov(iov)
+    reversible_res = c_rev.wrap_iov(iov)
+
+    assert [b.type for b in default_res.buffers] == [b.type for b in reversible_res.buffers]
+    assert [b.data for b in default_res.buffers] == [b.data for b in reversible_res.buffers]
+
+
+def test_ntlm_reversible_recovery_state_is_history_independent(ntlm_cred, monkeypatch):
+    key = os.urandom(16)
+
+    def new_pair() -> typing.Tuple[ntlm.NTLMProxy, ntlm.NTLMProxy]:
+        return _reversible_pair(ntlm_cred, session_key=key)
+
+    def exercise(history_size: int) -> int:
+        c, s = new_pair()
+        handle = _in_handle(s)
+
+        # Process the bulk of the history first. The message is large enough to be split across many sends.
+        chunk = 8 * 1024
+        for _ in range(history_size // chunk):
+            assert s.unwrap(c.wrap(b"h" * chunk).data).data == b"h" * chunk
+
+        snapshot_before = handle.snapshot()
+        state_size = len(snapshot_before[0])
+
+        # Count how many bytes the recovery path actually pushes through the RC4 state for the failing and retried
+        # message. This is the extra work a rollback costs.
+        processed = []
+        original_update = handle.update
+
+        def tracked_update(data: bytes) -> bytes:
+            processed.append(len(data))
+            return original_update(data)
+
+        monkeypatch.setattr(handle, "update", tracked_update)
+
+        message = b"m" * 32
+        wrapped = c.wrap(message)
+        tampered = bytearray(wrapped.data)
+        tampered[-1] ^= 0x01
+
+        with pytest.raises(BadMICError):
+            s.unwrap(bytes(tampered))
+
+        assert handle.snapshot() == snapshot_before
+
+        assert s.unwrap(wrapped.data).data == message
+        assert len(handle.snapshot()[0]) == state_size
+
+        # Only the failing message and the retried message were processed, no history was replayed. Each message costs
+        # its ciphertext plus the fixed 8 byte ESS checksum update, so the extra work only grows with the message.
+        assert processed == [len(message), 8, len(message), 8]
+
+        return state_size
+
+    small_state = exercise(64 * 1024)
+    large_state = exercise(8 * 1024 * 1024)
+
+    # The persistent recovery state is the same size regardless of how much history was processed.
+    assert small_state == large_state == 256
+
+
+def test_ntlm_reversible_requires_ess(ntlm_cred, monkeypatch):
+    # Without ESS there is no per direction RC4 stream to rewind so the mode must stay fail-closed.
+    monkeypatch.setenv("LM_COMPAT_LEVEL", "0")
+    c, s = _reversible_pair(ntlm_cred)
+
+    assert s.options & REVERSIBLE
+    assert not s._receive_can_rollback
+    assert not _in_handle(s).supports_snapshot
+
+    wrapped = c.wrap(b"data")
+    tampered = bytearray(wrapped.data)
+    tampered[-1] ^= 0xFF
+
+    with pytest.raises(BadMICError):
+        s.unwrap(bytes(tampered))
+
+    with pytest.raises(BadMICError):
+        s.unwrap(wrapped.data)
+
+
+def test_ntlm_reversible_stream_iov(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    wrapped = c.wrap(b"streamed")
+    stream = wrapped.data
+    tampered = bytearray(stream)
+    tampered[-1] ^= 0x01
+
+    with pytest.raises(BadMICError):
+        s.unwrap_iov([(spnego.iov.BufferType.stream, bytes(tampered)), spnego.iov.BufferType.data])
+
+    res = s.unwrap_iov([(spnego.iov.BufferType.stream, stream), spnego.iov.BufferType.data])
+    assert res.buffers[1].data == b"streamed"
+
+
+def test_ntlm_reversible_invalid_iov_keeps_position(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+    handle = _in_handle(s)
+    seq_before = s._NTLMProxy__seq_num_in  # type: ignore[attr-defined]
+    snapshot_before = handle.snapshot()
+
+    with pytest.raises(InvalidTokenError, match="unwrap_iov no IOV header buffer present"):
+        s.unwrap_iov([b"data"])
+
+    with pytest.raises(InvalidTokenError, match="unwrap_iov unsupported IOV buffer type padding"):
+        s.unwrap_iov([(spnego.iov.BufferType.header, b""), b"", (spnego.iov.BufferType.padding, b"")])
+
+    assert s._NTLMProxy__seq_num_in == seq_before  # type: ignore[attr-defined]
+    assert handle.snapshot() == snapshot_before
+
+
+def test_ntlm_reversible_success_advances_once(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    start = s._NTLMProxy__seq_num_in  # type: ignore[attr-defined]
+    s.unwrap(c.wrap(b"a").data)
+    assert s._NTLMProxy__seq_num_in == start + 1  # type: ignore[attr-defined]
+
+    msg = c.wrap(b"b")
+    s.unwrap_winrm(msg.data[:16], msg.data[16:])
+    assert s._NTLMProxy__seq_num_in == start + 2  # type: ignore[attr-defined]
+
+    msg_iov, _ = _wrap_iov_message(c, b"c")
+    s.unwrap_iov(msg_iov)
+    assert s._NTLMProxy__seq_num_in == start + 3  # type: ignore[attr-defined]
+
+    sig = c.sign(b"d")
+    s.verify(b"d", sig)
+    assert s._NTLMProxy__seq_num_in == start + 4  # type: ignore[attr-defined]
+
+
+def test_ntlm_reversible_negotiate_end_to_end(ntlm_cred):
+    options = spnego.NegotiateOptions.use_negotiate | REVERSIBLE
+    c = spnego.client(ntlm_cred[0], ntlm_cred[1], hostname=socket.gethostname(), protocol="negotiate", options=options)
+    s = spnego.server(protocol="negotiate", options=options)
+
+    token = None
+    for _ in range(10):
+        token = c.step(token)
+        if c.complete:
+            break
+        token = s.step(token)
+
+    assert c.complete
+    assert s.complete
+
+    # The NTLM fallback context has the rollback enabled.
+    assert s._context._receive_can_rollback  # type: ignore[attr-defined]
+
+    wrapped = c.wrap(b"spnego payload")
+    tampered = bytearray(wrapped.data)
+    tampered[-1] ^= 0x01
+
+    with pytest.raises(BadMICError):
+        s.unwrap(bytes(tampered))
+
+    assert s.unwrap(wrapped.data).data == b"spnego payload"
+
+
+def test_ntlm_reversible_verify_interleaved_with_unwrap(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    # Alternate a sign/verify MIC with wrapped messages. Every path consumes the same keystream and sequence number.
+    sig = c.sign(b"mic 1")
+    assert s.verify(b"mic 1", sig) == 0
+
+    assert s.unwrap(c.wrap(b"wrapped 1").data).data == b"wrapped 1"
+
+    # A failed verify in between does not disturb either stream. The MIC is corrupted in transit and the sender
+    # retries the original message without signing anything new.
+    sig2 = c.sign(b"mic 2")
+    corrupted_sig = bytearray(sig2)
+    corrupted_sig[4] ^= 0x01
+    with pytest.raises(BadMICError):
+        s.verify(b"mic 2", bytes(corrupted_sig))
+
+    assert s.verify(b"mic 2", sig2) == 0
+
+    msg = c.wrap(b"wrapped 2")
+    tampered = bytearray(msg.data)
+    tampered[-1] ^= 0x01
+    with pytest.raises(BadMICError):
+        s.unwrap(bytes(tampered))
+
+    assert s.unwrap(msg.data).data == b"wrapped 2"
+
+
+def test_ntlm_reversible_client_receive_rollback(ntlm_cred):
+    c, s = _reversible_pair(ntlm_cred)
+
+    # Both directions of a completed context opt in.
+    assert c._receive_can_rollback and s._receive_can_rollback
+
+    wrapped = s.wrap(b"server to client")
+    tampered = bytearray(wrapped.data)
+    tampered[-1] ^= 0x01
+
+    with pytest.raises(BadMICError):
+        c.unwrap(bytes(tampered))
+
+    assert c.unwrap(wrapped.data).data == b"server to client"
+
+
+def test_ntlm_reversible_multi_round_send_stability(ntlm_cred):
+    key = os.urandom(16)
+    c, s = _reversible_pair(ntlm_cred, session_key=key)
+    c_ref, s_ref = _reversible_pair(ntlm_cred, session_key=key)
+
+    for i in range(20):
+        # Client sends, server receives a corrupted copy then the original.
+        plain = b"round %d" % i
+        wrapped = c.wrap(plain)
+        tampered = bytearray(wrapped.data)
+        tampered[-1] ^= 0x01
+
+        with pytest.raises(BadMICError):
+            s.unwrap(bytes(tampered))
+        assert s.unwrap(wrapped.data).data == plain
+
+        # The server send stream must have produced exactly what the reference session produced at the same point.
+        server_msg = s.wrap(b"reply %d" % i).data
+        assert server_msg == s_ref.wrap(b"reply %d" % i).data

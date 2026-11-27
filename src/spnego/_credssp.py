@@ -278,6 +278,10 @@ class CredSSPProxy(ContextProxy):
         if options & NegotiateOptions.session_key:
             raise FeatureMissingError(NegotiateOptions.session_key)
 
+        if options & NegotiateOptions.ntlm_reversible_verification:
+            # The CredSSP session integrity comes from TLS, not the NTLM context it authenticates with.
+            raise FeatureMissingError(NegotiateOptions.ntlm_reversible_verification)
+
         self._credentials = credentials
         self._options = options & ~NegotiateOptions.wrapping_winrm  # WinRM wrapping won't apply for auth context.
 

@@ -324,6 +324,11 @@ class NTLMProxy(ContextProxy):
         self.__seq_num_in = 0
         self.__seq_num_out = 0
 
+        # Opt in receive rollback, see the ntlm_reversible_verification option. The incoming handle can only take
+        # snapshots when ESS was negotiated, otherwise the receive path stays fail-closed like it always has.
+        self._reversible_verification = bool(options & NegotiateOptions.ntlm_reversible_verification)
+        self._receive_can_rollback = False
+
     @classmethod
     def available_protocols(cls, options: typing.Optional[NegotiateOptions] = None) -> typing.List[str]:
         return ["ntlm"]
@@ -402,13 +407,24 @@ class NTLMProxy(ContextProxy):
             self._sign_key_out = signkey(self._context_attr, session_key, self.usage)
             self._sign_key_in = signkey(self._context_attr, session_key, in_usage)
 
+            # Rollback of the receive state is only meaningful when the incoming signature consumes the incoming RC4
+            # keystream and when the receive sequence number is tracked separately from the send one, both of which
+            # require ESS. Without ESS there is no per direction keystream that can be rewound so keep the old
+            # fail-closed behaviour.
+            self._receive_can_rollback = self._reversible_verification and bool(
+                self._context_attr & NegotiateFlags.extended_session_security
+            )
+
             # Found a vague reference in MS-NLMP that states if NTLMv2 authentication was not used then only 1 key is
             # used for sealing. This seems to reference when NTLMSSP_NEGOTIATE_EXTENDED_SESSION_SECURITY is not set and
             # not NTLMv2 messages itself.
             # https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/d1c86e81-eb66-47fd-8a6f-970050121347
             if self._context_attr & NegotiateFlags.extended_session_security:
                 self._handle_out = rc4init(sealkey(self._context_attr, session_key, self.usage))
-                self._handle_in = rc4init(sealkey(self._context_attr, session_key, in_usage))
+                self._handle_in = rc4init(
+                    sealkey(self._context_attr, session_key, in_usage),
+                    reversible=self._receive_can_rollback,
+                )
             else:
                 self._handle_out = self._handle_in = rc4init(sealkey(self._context_attr, session_key, self.usage))
 
@@ -748,8 +764,7 @@ class NTLMProxy(ContextProxy):
             raise NoContextError(context_msg="Cannot unwrap until context has been established")
 
         signature = data[:16]
-        msg = self._handle_in.update(data[16:])
-        self.verify(msg, signature)
+        msg = self._receive(data[16:], lambda in_msg: in_msg, signature)
 
         return UnwrapResult(data=msg, encrypted=True, qop=0)
 
@@ -828,11 +843,12 @@ class NTLMProxy(ContextProxy):
         if data_idx == -1:
             raise InvalidTokenError(context_msg="unwrap_iov no IOV data buffer present")
 
-        dec = self._handle_in.update(res[data_idx].data or b"")
-        res[data_idx] = IOVResBuffer(BufferType.data, dec)
-        signature_input[data_sig_idx] = dec
+        def build_to_sign(in_msg: bytes) -> bytes:
+            signature_input[data_sig_idx] = in_msg
+            return b"".join(signature_input)
 
-        self.verify(b"".join(signature_input), res[header_idx].data or b"")
+        dec = self._receive(res[data_idx].data or b"", build_to_sign, res[header_idx].data or b"")
+        res[data_idx] = IOVResBuffer(BufferType.data, dec)
 
         return IOVUnwrapResult(tuple(res), encrypted=True, qop=0)
 
@@ -840,10 +856,7 @@ class NTLMProxy(ContextProxy):
         if not self._handle_in:
             raise NoContextError(context_msg="Cannot unwrap until context has been established")
 
-        msg = self._handle_in.update(data)
-        self.verify(msg, header)
-
-        return msg
+        return self._receive(data, lambda in_msg: in_msg, header)
 
     def sign(self, data: bytes, qop: typing.Optional[int] = None) -> bytes:
         if qop:
@@ -861,12 +874,24 @@ class NTLMProxy(ContextProxy):
         )
 
     def verify(self, data: bytes, mic: bytes) -> int:
-        if not self._handle_in or self._sign_key_in is None:
+        handle = self._handle_in
+        if not handle or self._sign_key_in is None:
             raise NoContextError(context_msg="Cannot verify until context has been established")
+
+        if self._receive_can_rollback:
+            # Signing with ESS consumes the incoming keystream as well, so a failed verification must rewind it and
+            # leave the receive sequence number untouched for the message to be retried.
+            snapshot = handle.snapshot()
+            try:
+                return self._verify_with_rollback(data, mic)
+
+            except Exception:
+                handle.restore(snapshot)
+                raise
 
         expected_sig = sign(
             self._context_attr,
-            self._handle_in,
+            handle,
             self._sign_key_in,
             self._seq_num_in,
             data,
@@ -876,6 +901,65 @@ class NTLMProxy(ContextProxy):
             raise BadMICError(context_msg="Invalid Message integrity Check (MIC) detected")
 
         return 0
+
+    def _verify_with_rollback(self, data: bytes, mic: bytes) -> int:
+        """Verify a signature without advancing the receive state on failure.
+
+        The caller must have captured a snapshot of the incoming keystream before the ciphertext, if any, was decrypted
+        and restore it when this raises.
+        """
+        handle = self._handle_in
+        if handle is None or self._sign_key_in is None:
+            raise NoContextError(context_msg="Cannot verify until context has been established")
+
+        # ESS is required for rollback so the receive sequence number is the private counter rather than the send one.
+        expected_sig = sign(
+            self._context_attr,
+            handle,
+            self._sign_key_in,
+            self.__seq_num_in,
+            data,
+        )
+
+        if expected_sig != mic:
+            raise BadMICError(context_msg="Invalid Message integrity Check (MIC) detected")
+
+        self.__seq_num_in += 1
+
+        return 0
+
+    def _receive(
+        self,
+        data: bytes,
+        build_to_sign: typing.Callable[[bytes], bytes],
+        mic: bytes,
+    ) -> bytes:
+        """Decrypts and verifies an incoming message as a single receive step.
+
+        All the unwrap functions funnel through here so they share one incoming keystream position and one receive
+        sequence number. When rollback is enabled the position is captured before any ciphertext is processed and a
+        verification failure restores it, which makes the whole step atomic. Otherwise the existing fail-closed
+        behaviour applies and a failure leaves the receive state advanced.
+        """
+        handle = self._handle_in
+        if handle is None:
+            raise NoContextError(context_msg="Cannot unwrap until context has been established")
+
+        if self._receive_can_rollback:
+            snapshot = handle.snapshot()
+            try:
+                msg = handle.update(data)
+                self._verify_with_rollback(build_to_sign(msg), mic)
+                return msg
+
+            except Exception:
+                handle.restore(snapshot)
+                raise
+
+        msg = handle.update(data)
+        self.verify(build_to_sign(msg), mic)
+
+        return msg
 
     @property
     def _context_attr_map(self) -> typing.List[typing.Tuple[ContextReq, int]]:

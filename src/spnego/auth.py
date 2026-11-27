@@ -11,7 +11,7 @@ from spnego._negotiate import NegotiateProxy
 from spnego._ntlm import NTLMProxy
 from spnego._sspi import SSPIProxy
 from spnego.channel_bindings import GssChannelBindings
-from spnego.exceptions import NegotiateOptions
+from spnego.exceptions import FeatureMissingError, NegotiateOptions
 
 
 def _new_context(
@@ -60,6 +60,17 @@ def _new_context(
     # Negotiate auth is used in the CredSSP authentication process.
     if proto == "credssp":
         proxy = CredSSPProxy
+
+    elif options & NegotiateOptions.ntlm_reversible_verification:
+        # Rolling back a failed receive can only be done by the Python NTLM context. A native provider would silently
+        # fail closed instead so pick the Python one when it can be used and reject it when it cannot.
+        if proto not in ["ntlm", "negotiate"]:
+            raise FeatureMissingError(NegotiateOptions.ntlm_reversible_verification)
+
+        if options & (NegotiateOptions.use_sspi | NegotiateOptions.use_gssapi):
+            raise FeatureMissingError(NegotiateOptions.ntlm_reversible_verification)
+
+        proxy = NegotiateProxy if proto == "negotiate" else NTLMProxy
 
     elif options & NegotiateOptions.use_sspi or (not use_specified and proto in sspi_protocols):
         proxy = SSPIProxy

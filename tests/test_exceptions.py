@@ -148,3 +148,13 @@ def test_operation_not_available_from_sspi():
     assert actual.ERROR_CODE == exceptions.ErrorCode.unavailable
     assert actual.base_error == base_error
     assert actual.message.startswith("SpnegoError (16): ")
+
+
+def test_feature_missing_reversible_verification():
+    expected = (
+        "The selected NTLM provider cannot roll back a failed integrity check, only the pure Python NTLM "
+        "context can."
+    )
+    err = exceptions.FeatureMissingError(exceptions.NegotiateOptions.ntlm_reversible_verification)
+    assert str(err) == expected
+    assert err.message == expected
