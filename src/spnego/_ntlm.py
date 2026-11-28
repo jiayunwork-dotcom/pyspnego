@@ -5,6 +5,7 @@ import base64
 import logging
 import os
 import socket
+import struct
 import typing
 
 from spnego._context import (
@@ -40,6 +41,7 @@ from spnego._ntlm_raw.crypto import (
     sealkey,
     signkey,
 )
+from spnego._ntlm_raw.datagram import DatagramReplayWindow
 from spnego._ntlm_raw.messages import (
     Authenticate,
     AvFlags,
@@ -52,7 +54,7 @@ from spnego._ntlm_raw.messages import (
     TargetInfo,
     Version,
 )
-from spnego._ntlm_raw.security import seal, sign
+from spnego._ntlm_raw.security import SIGNATURE_SIZE, seal, seal_datagram, sign, unseal_datagram
 from spnego._text import to_text
 from spnego.channel_bindings import GssChannelBindings
 from spnego.exceptions import (
@@ -234,6 +236,29 @@ class _NTLMCredential:
             self.domain, self.username, self.lm_hash, self.nt_hash = _get_credential(self._store, domain, username)
 
 
+class _NTLMDatagramState:
+    """Per direction state for the connectionless datagram entry points.
+
+    A separate instance is created lazily for each direction (outgoing and incoming) so the send sequence numbers,
+    receive replay window and the direction specific derived keys never get mixed. The state is independent of the
+    connection oriented RC4 handles and sequence counters, so using ``wrap``/``unwrap`` and
+    ``wrap_datagram``/``unwrap_datagram`` on the same context does not interfere with each other.
+
+    Attributes:
+        seal_key: The direction specific sealing key derived from the session key.
+        sign_key: The direction specific signing key derived from the session key.
+        seq_num: The next sequence number to use when sending, starts at 0 and is never reset for the life of the
+            context.
+        replay_window: The fixed size window that rejects replays and stale datagrams on receive.
+    """
+
+    def __init__(self, flags: int, session_key: bytes, usage: str, window: int) -> None:
+        self.seal_key = sealkey(flags, session_key, usage)
+        self.sign_key = signkey(flags, session_key, usage)
+        self.seq_num = 0
+        self.replay_window = DatagramReplayWindow(window)
+
+
 class NTLMProxy(ContextProxy):
     """A context wrapper for a Python managed NTLM context.
 
@@ -251,8 +276,17 @@ class NTLMProxy(ContextProxy):
         usage: str = "initiate",
         protocol: str = "ntlm",
         options: NegotiateOptions = NegotiateOptions.none,
+        datagram_window: int = 4096,
         **kwargs: typing.Any,
     ) -> None:
+        if not isinstance(datagram_window, int) or isinstance(datagram_window, bool):
+            raise TypeError("datagram_window must be an int")
+
+        if not 1 <= datagram_window <= 65536:
+            raise ValueError("datagram_window must be between 1 and 65536, got %d" % datagram_window)
+
+        self._datagram_window_size = datagram_window
+
         credentials = unify_credentials(username, password, required_protocol="ntlm")
         super(NTLMProxy, self).__init__(
             credentials, hostname, service, channel_bindings, context_req, usage, protocol, options
@@ -324,6 +358,13 @@ class NTLMProxy(ContextProxy):
         self.__seq_num_in = 0
         self.__seq_num_out = 0
 
+        # Connectionless datagram state, one object per direction. Created lazily on the first datagram call so a
+        # context that only uses the stream entry points pays no memory for the replay window.
+        self._datagram_out: typing.Optional[_NTLMDatagramState] = None
+        self._datagram_in: typing.Optional[_NTLMDatagramState] = None
+        # Whether the completed session authenticated with NTLMv2 rather than an NTLMv1 response.
+        self._ntlmv2_authenticated = False
+
         # Opt in receive rollback, see the ntlm_reversible_verification option. The incoming handle can only take
         # snapshots when ESS was negotiated, otherwise the receive path stays fail-closed like it always has.
         self._reversible_verification = bool(options & NegotiateOptions.ntlm_reversible_verification)
@@ -375,6 +416,7 @@ class NTLMProxy(ContextProxy):
             usage=self.usage,
             protocol=self.protocol,
             options=self.options,
+            datagram_window=self._datagram_window_size,
         )
 
     def step(
@@ -581,6 +623,7 @@ class NTLMProxy(ContextProxy):
         expected_mic = None
 
         if auth.nt_challenge_response and len(auth.nt_challenge_response) > 24:
+            self._ntlmv2_authenticated = True
             nt_hash = ntowfv2(auth.user_name, self._credential.nt_hash, auth.domain_name)
 
             nt_challenge = NTClientChallengeV2.unpack(auth.nt_challenge_response[16:])
@@ -858,6 +901,145 @@ class NTLMProxy(ContextProxy):
 
         return self._receive(data, lambda in_msg: in_msg, header)
 
+    def wrap_datagram(self, data: bytes) -> WrapResult:
+        """Wrap an independent, connectionless datagram.
+
+        Unlike :meth:`wrap` the output is not tied to a shared keystream: each datagram is sealed with a fresh RC4
+        stream derived from this direction's sealing key and carries its own 32 bit sequence number inside the 16
+        byte signature, so the peer can decrypt datagrams in any order as long as they fall inside its replay
+        window. Sequence numbers start at 0, are tracked independently per direction and per context, and the
+        counter refuses to wrap past the 32 bit limit instead of reusing a message key.
+
+        Args:
+            data: The plaintext datagram to protect.
+
+        Returns:
+            WrapResult: The 16 byte signature followed by the ciphertext.
+
+        Raises:
+            NoContextError: The handshake has not completed.
+            OperationNotAvailableError: The session is not pure Python NTLMv2 with ESS and key exchange.
+            SpnegoError: The 32 bit sequence number space is exhausted.
+        """
+        state = self._get_datagram_state("out")
+
+        if state.seq_num > 0xFFFFFFFF:
+            raise SpnegoError(
+                ErrorCode.failure,
+                context_msg="NTLM datagram sequence number space exhausted, cannot wrap without reusing a message key",
+            )
+
+        sealed, signature = seal_datagram(
+            self._context_attr,
+            state.seal_key,
+            state.sign_key,
+            state.seq_num,
+            data,
+        )
+        state.seq_num += 1
+
+        return WrapResult(data=signature + sealed, encrypted=True)
+
+    def unwrap_datagram(self, data: bytes) -> UnwrapResult:
+        """Verify, decrypt and de-duplicate an independent datagram.
+
+        The datagram is rejected without touching the replay window when it is truncated, malformed, fails its
+        integrity check, duplicates an already delivered sequence number or is older than the configured window. A
+        genuine datagram presented after a failed attempt is still accepted, and lost datagrams never block later
+        ones. On success the plaintext is delivered exactly once per sequence number.
+
+        Args:
+            data: The signature plus ciphertext produced by the peer's :meth:`wrap_datagram`.
+
+        Returns:
+            UnwrapResult: The decrypted datagram.
+
+        Raises:
+            NoContextError: The handshake has not completed.
+            OperationNotAvailableError: The session is not pure Python NTLMv2 with ESS and key exchange.
+            InvalidTokenError: The datagram is truncated, malformed or carries an out of range sequence number.
+            BadMICError: The checksum does not verify.
+        """
+        state = self._get_datagram_state("in")
+
+        if not isinstance(data, (bytes, bytearray)) or len(data) < SIGNATURE_SIZE:
+            raise InvalidTokenError(
+                context_msg="NTLM datagram must contain the %d byte signature followed by the ciphertext"
+                % SIGNATURE_SIZE
+            )
+
+        signature = bytes(data[:SIGNATURE_SIZE])
+        if signature[:4] != b"\x01\x00\x00\x00":
+            raise InvalidTokenError(context_msg="NTLM datagram signature has an unsupported version")
+
+        seq_num = struct.unpack("<I", signature[12:16])[0]
+
+        # Replay/stale filtering happens before any cryptographic work and never mutates state. A forged large
+        # sequence number therefore cannot move the window unless its checksum also verifies, which requires the
+        # session keys.
+        if not state.replay_window.check(seq_num):
+            raise InvalidTokenError(
+                context_msg="NTLM datagram sequence number %d is a duplicate or outside the receive window" % seq_num
+            )
+
+        # The unseal uses a fresh, throwaway RC4 stream so it has no effect on any context state; the replay window
+        # is only touched again below once the checksum has verified.
+        msg, verified_seq_num = unseal_datagram(
+            self._context_attr,
+            state.seal_key,
+            state.sign_key,
+            signature,
+            bytes(data[SIGNATURE_SIZE:]),
+        )
+
+        # Defense in depth: the number came out of the authenticated signature, make sure it matches the one that
+        # passed the window pre-check before recording it.
+        if verified_seq_num != seq_num:
+            raise InvalidTokenError(context_msg="NTLM datagram sequence number mismatch during verification")
+
+        state.replay_window.commit(verified_seq_num)
+
+        return UnwrapResult(data=msg, encrypted=True, qop=0)
+
+    def _get_datagram_state(self, direction: str) -> "_NTLMDatagramState":
+        """Return the lazily created per direction datagram state after validating the session prerequisites."""
+        if not self._complete:
+            raise NoContextError(
+                context_msg="Cannot use NTLM datagram protection until the context has been established"
+            )
+
+        if not self._ntlmv2_authenticated:
+            raise OperationNotAvailableError(
+                context_msg="NTLM datagram protection is only available for NTLMv2 authenticated sessions"
+            )
+
+        if self._context_attr & NegotiateFlags.extended_session_security == 0:
+            raise OperationNotAvailableError(
+                context_msg="NTLM datagram protection requires NTLMSSP_NEGOTIATE_EXTENDED_SESSION_SECURITY"
+            )
+
+        if self._context_attr & NegotiateFlags.key_exch == 0:
+            raise OperationNotAvailableError(
+                context_msg="NTLM datagram protection requires NTLMSSP_NEGOTIATE_KEY_EXCH"
+            )
+
+        session_key = self._session_key or b""
+        if direction == "out":
+            if self._datagram_out is None:
+                self._datagram_out = _NTLMDatagramState(
+                    self._context_attr, session_key, self.usage, self._datagram_window_size
+                )
+
+            return self._datagram_out
+
+        if self._datagram_in is None:
+            in_usage = "accept" if self.usage == "initiate" else "initiate"
+            self._datagram_in = _NTLMDatagramState(
+                self._context_attr, session_key, in_usage, self._datagram_window_size
+            )
+
+        return self._datagram_in
+
     def sign(self, data: bytes, qop: typing.Optional[int] = None) -> bytes:
         if qop:
             raise UnsupportedQop(context_msg="Unsupported QoP value %s specified for NTLM" % qop)
@@ -1019,6 +1201,7 @@ class NTLMProxy(ContextProxy):
         client_challenge = os.urandom(8)
 
         if self._nt_v2:
+            self._ntlmv2_authenticated = True
             target_info = challenge.target_info.copy() if challenge.target_info else TargetInfo()
 
             if AvId.timestamp in target_info:

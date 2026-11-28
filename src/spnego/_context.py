@@ -10,7 +10,7 @@ import warnings
 from spnego._credential import Credential
 from spnego._text import to_text
 from spnego.channel_bindings import GssChannelBindings
-from spnego.exceptions import FeatureMissingError, NegotiateOptions, SpnegoError
+from spnego.exceptions import FeatureMissingError, NegotiateOptions, OperationNotAvailableError, SpnegoError
 from spnego.iov import BufferType, IOVBuffer, IOVResBuffer
 
 F = typing.TypeVar("F", bound=typing.Callable[..., typing.Any])
@@ -637,6 +637,42 @@ class ContextProxy(metaclass=abc.ABCMeta):
             bytes: The unwrapped message.
         """
         pass  # pragma: no cover
+
+    def wrap_datagram(self, data: bytes) -> WrapResult:
+        """Wrap an independent connectionless datagram.
+
+        This is the datagram counterpart of :meth:`wrap` used by providers that implement the MS-NLMP connectionless
+        sealing rules. Each call produces a self contained 16 byte signature plus ciphertext that the peer can
+        decrypt independently of any other datagram, with an explicit sequence number providing replay and reorder
+        protection. Providers without a connectionless implementation raise
+        :class:`spnego.exceptions.OperationNotAvailableError`.
+
+        Args:
+            data: The plaintext datagram to protect.
+
+        Returns:
+            WrapResult: The wrapped datagram.
+        """
+        raise OperationNotAvailableError(
+            context_msg=f"{type(self).__name__} does not support connectionless datagram protection"
+        )
+
+    def unwrap_datagram(self, data: bytes) -> UnwrapResult:
+        """Unwrap an independent connectionless datagram.
+
+        The counterpart of :meth:`wrap_datagram`. Replays, stale datagrams and integrity failures are rejected
+        without affecting the receive window or any later datagram. Providers without a connectionless implementation
+        raise :class:`spnego.exceptions.OperationNotAvailableError`.
+
+        Args:
+            data: The signature plus ciphertext of the received datagram.
+
+        Returns:
+            UnwrapResult: The decrypted datagram.
+        """
+        raise OperationNotAvailableError(
+            context_msg=f"{type(self).__name__} does not support connectionless datagram protection"
+        )
 
     @abc.abstractmethod
     def sign(self, data: bytes, qop: typing.Optional[int] = None) -> bytes:

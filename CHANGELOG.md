@@ -2,6 +2,20 @@
 
 ## TBD
 
+* Add connectionless `wrap_datagram` and `unwrap_datagram` entry points for the pure Python NTLM context
+  * Each datagram is independently sealed under the MS-NLMP connectionless rules (16 byte Version 1 signature followed
+    by ciphertext) with a fresh RC4 stream per datagram, so out of order delivery and lost datagrams never block
+    later messages unlike the byte stream `wrap`/`unwrap` path
+  * Only completed NTLMv2 sessions with Extended Session Security and key exchange are supported; every other
+    combination raises `OperationNotAvailableError` and GSSAPI, SSPI and CredSSP contexts keep the base class
+    rejection
+  * Send sequence numbers start at 0 per direction and per context, are independent of the stream counters and fail
+    once the 32 bit space is exhausted rather than wrapping and reusing a message key
+  * Receivers track the highest verified sequence number with a fixed size replay window (`datagram_window`, 1 to
+    65536, default 4096); duplicates and stale datagrams are rejected, verification failures never move the window or
+    deliver plaintext, and the retained memory depends only on the window size not the packet count
+  * Negotiate dispatches the entry points to the selected inner context, so an SPNEGO session that chose NTLM applies
+    the same direction keys, sequence counters and window rules on both ends
 * Add `NegotiateOptions.ntlm_reversible_verification` for the pure Python NTLM context
   * When enabled with ESS negotiated, a received message that fails its integrity check no longer consumes the
     incoming RC4 keystream or the receive sequence number, so the sender can resend the original message and it is

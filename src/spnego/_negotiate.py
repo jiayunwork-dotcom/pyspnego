@@ -61,8 +61,17 @@ class NegotiateProxy(ContextProxy):
         usage: str = "initiate",
         protocol: str = "negotiate",
         options: NegotiateOptions = NegotiateOptions.none,
+        datagram_window: int = 4096,
         **kwargs: typing.Any,
     ) -> None:
+        if not isinstance(datagram_window, int) or isinstance(datagram_window, bool):
+            raise TypeError("datagram_window must be an int")
+
+        if not 1 <= datagram_window <= 65536:
+            raise ValueError("datagram_window must be between 1 and 65536, got %d" % datagram_window)
+
+        self._datagram_window = datagram_window
+
         credentials = unify_credentials(username, password)
         super(NegotiateProxy, self).__init__(
             credentials, hostname, service, channel_bindings, context_req, usage, protocol, options
@@ -138,6 +147,7 @@ class NegotiateProxy(ContextProxy):
             usage=self.usage,
             protocol=self.protocol,
             options=self.options,
+            datagram_window=self._datagram_window,
             _negotiate_contexts={m: c[0].new_context() for m, c in self._context_list.items()},
         )
 
@@ -402,6 +412,14 @@ class NegotiateProxy(ContextProxy):
     def unwrap_winrm(self, header: bytes, data: bytes) -> bytes:
         return self._context.unwrap_winrm(header, data)
 
+    def wrap_datagram(self, data: bytes) -> WrapResult:
+        # Dispatch is bound to the chosen inner context; when NTLM won the negotiation this lands on NTLMProxy which
+        # applies the same per direction keys, sequence counters and replay window as a direct NTLM context.
+        return self._context.wrap_datagram(data)
+
+    def unwrap_datagram(self, data: bytes) -> UnwrapResult:
+        return self._context.unwrap_datagram(data)
+
     def sign(self, data: bytes, qop: typing.Optional[int] = None) -> bytes:
         return self._context.sign(data, qop=qop)
 
@@ -452,7 +470,7 @@ class NegotiateProxy(ContextProxy):
         last_err = None
 
         if not available_contexts:
-            context_kwargs: typing.Dict[str, typing.Any] = {
+            base_context_kwargs: typing.Dict[str, typing.Any] = {
                 "hostname": self._hostname,
                 "service": self._service,
                 "channel_bindings": self.channel_bindings,
@@ -465,6 +483,12 @@ class NegotiateProxy(ContextProxy):
                     continue
 
                 protocol = mech.name
+                context_kwargs = dict(base_context_kwargs)
+                # The window only applies to the pure Python NTLM context. GSSAPI/SSPI contexts would silently drop an
+                # unknown kwarg or reject it, so it is passed where it is actually implemented.
+                if protocol == "ntlm":
+                    context_kwargs["datagram_window"] = self._datagram_window
+
                 try:
                     log.debug(f"Attempting to create {protocol} context when building SPNEGO mech list")
 

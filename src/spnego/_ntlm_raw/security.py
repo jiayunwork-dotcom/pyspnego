@@ -1,12 +1,16 @@
 # Copyright: (c) 2020, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import hmac
 import struct
 import typing
 
-from spnego._ntlm_raw.crypto import RC4Handle, crc32, hmac_md5, rc4
+from spnego._ntlm_raw.crypto import RC4Handle, crc32, hmac_md5, rc4, rc4init
 from spnego._ntlm_raw.messages import NegotiateFlags
-from spnego.exceptions import OperationNotAvailableError
+from spnego.exceptions import BadMICError, InvalidTokenError, OperationNotAvailableError
+
+#: Length of the NTLMSSP_MESSAGE_SIGNATURE used with Extended Session Security (Version 1).
+SIGNATURE_SIZE = 16
 
 
 def seal(
@@ -182,3 +186,115 @@ def _mac_with_ess(flags: int, handle: RC4Handle, signing_key: bytes, seq_num: in
         checksum = handle.update(checksum)
 
     return b"\x01\x00\x00\x00" + checksum + b_seq_num
+
+
+def seal_datagram(
+    flags: int,
+    seal_key: bytes,
+    signing_key: bytes,
+    seq_num: int,
+    b_data: bytes,
+) -> typing.Tuple[bytes, bytes]:
+    """Create a sealed connectionless NTLM datagram.
+
+    Implements the connectionless rules in `MS-NLMP Connection-Oriented versus Connectionless`_. Unlike the
+    connection oriented variant there is no shared keystream: every datagram starts a fresh RC4 stream from the
+    direction's sealing key so datagrams are independently decryptable in any order. The message sequence number is
+    supplied by the caller, carried in clear in the signature and binds the checksum to a specific datagram.
+
+    The datagram must use Extended Session Security and key exchange, which means the signature is the 16 byte
+    Version 1 form::
+
+        Version   (4):  0x00000001
+        Checksum  (8):  RC4(Handle, HMAC_MD5(SigningKey, SeqNum || Message)[0..7])
+        SeqNum    (4):  the application supplied sequence number
+
+    Args:
+        flags: The negotiated flags between the initiator and acceptor.
+        seal_key: The direction specific sealing key from :meth:`sealkey`.
+        signing_key: The direction specific signing key from :meth:`signkey`.
+        seq_num: The application supplied 32 bit sequence number for the datagram.
+        b_data: The data/message bytes to seal.
+
+    Returns:
+        Tuple[bytes, bytes]: The sealed message bytes and the 16 byte message signature.
+
+    .. _MS-NLMP Connection-Oriented versus Connectionless:
+        https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/2150298e-d644-4afc-b3ff-18ba41d3007e
+    """
+    _check_datagram_flags(flags)
+
+    handle = rc4init(seal_key)
+    seal_msg = handle.update(b_data)
+
+    checksum = hmac_md5(signing_key, struct.pack("<I", seq_num) + b_data)[:8]
+    # The same fresh keystream that encrypted the body continues into the checksum, exactly like the connection
+    # oriented path but without any state carried between datagrams.
+    checksum = handle.update(checksum)
+    signature = b"\x01\x00\x00\x00" + checksum + struct.pack("<I", seq_num)
+
+    return seal_msg, signature
+
+
+def unseal_datagram(
+    flags: int,
+    seal_key: bytes,
+    signing_key: bytes,
+    signature: bytes,
+    b_data: bytes,
+) -> typing.Tuple[bytes, int]:
+    """Decrypt and verify a connectionless NTLM datagram.
+
+    The inverse of :meth:`seal_datagram`. A fresh RC4 stream is derived from the sealing key for every call so the
+    order in which datagrams are presented is irrelevant. The sequence number is read from the signature itself and
+    the HMAC checksum is compared in constant time; on any failure the plaintext that was tentatively decrypted is
+    not returned and no receive state in the caller is touched.
+
+    Args:
+        flags: The negotiated flags between the initiator and acceptor.
+        seal_key: The direction specific sealing key from :meth:`sealkey`.
+        signing_key: The direction specific signing key from :meth:`signkey`.
+        signature: The 16 byte NTLM message signature from the received datagram.
+        b_data: The encrypted portion of the received datagram.
+
+    Returns:
+        Tuple[bytes, int]: The decrypted message bytes and the sequence number carried in the signature.
+
+    Raises:
+        InvalidTokenError: The signature is truncated or is not a Version 1 NTLM signature.
+        BadMICError: The recomputed checksum does not match the signature.
+    """
+    _check_datagram_flags(flags)
+
+    if not isinstance(signature, (bytes, bytearray)) or len(signature) != SIGNATURE_SIZE:
+        raise InvalidTokenError(
+            context_msg="NTLM datagram signature must be exactly %d bytes" % SIGNATURE_SIZE
+        )
+
+    if signature[:4] != b"\x01\x00\x00\x00":
+        raise InvalidTokenError(context_msg="NTLM datagram signature has an unsupported version")
+
+    received_checksum = bytes(signature[4:12])
+    seq_num = struct.unpack("<I", signature[12:16])[0]
+
+    handle = rc4init(seal_key)
+    msg = handle.update(b_data)
+
+    expected_checksum = handle.update(hmac_md5(signing_key, struct.pack("<I", seq_num) + msg)[:8])
+    if not hmac.compare_digest(expected_checksum, received_checksum):
+        raise BadMICError(context_msg="Invalid Message integrity Check (MIC) detected for NTLM datagram")
+
+    return msg, seq_num
+
+
+def _check_datagram_flags(flags: int) -> None:
+    """Validate the negotiated flags support the connectionless ESS + key exchange path."""
+    if flags & NegotiateFlags.extended_session_security == 0:
+        raise OperationNotAvailableError(
+            context_msg="NTLM datagram protection requires NTLMSSP_NEGOTIATE_EXTENDED_SESSION_SECURITY"
+        )
+
+    if flags & NegotiateFlags.key_exch == 0:
+        raise OperationNotAvailableError(
+            context_msg="NTLM datagram protection requires NTLMSSP_NEGOTIATE_KEY_EXCH"
+        )
